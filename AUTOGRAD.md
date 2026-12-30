@@ -4,11 +4,44 @@ Run `python -m pytest -q` from the checkout. The CPU checks in
 `tests/test_autograd.py` use the bundled alanine structure, a synthetic
 Gly–Ser peptide, and a density with known behavior at the angular boundary.
 
-The registered scoring modules load 12 tensors from the bundled checkpoint.
-Inspect `ForceField().unsupported_weights` for the four electrostatic weights
-without corresponding implementations. Loading a tensor does not prove
-that its term is active. Electrostatics and rotamer violation still need
-implementation work. The score is experimental.
+The registered modules now load all 16 bundled checkpoint tensors strictly.
+The score is experimental. Rotamer violation is still a placeholder.
+
+## Electrostatic model
+
+The historical implementation at `a66596b:vitra/energies/Electro_net.py`
+computed four contributions but returned only the nonvirtual term. Only
+the global and ordinary electrostatic weights had nonzero checkpoint values.
+The default restores screened charge pairs, radius and hydrogen-bond floors,
+equal sharing between endpoints and per-atom accessibility scaling. Pairs
+are deduplicated before scoring. The upstream neighbor list still limits
+the full model to 7 Å even though the standalone module accepts 15 Å.
+
+Enable any subset of the provisional terms explicitly.
+
+```python
+model = ForceField(device="cpu", electrostatic_corrections=("kon", "stack", "helix"))
+```
+
+| Parameter | Contribution |
+|---|---|
+| weightNonVirt | Screened nonvirtual charge pairs |
+| weightKon | Interchain approach correction for nondipolar charge sites |
+| weightargStack | Parallel or antiparallel Arg CZ pairs and Arg CZ with Phe/Tyr RC |
+| weightotherVirtuals | Experimental helix end charges inferred from hydrogen bonds |
+
+Each term uses the ordinary multiplier `1 + tanh(weight)`. For the last
+three this mapping is inferred. Zero initializes the multiplier to one.
+Stacking uses the acute interplane angle for attenuation and CZ for Arg,
+correcting inconsistent angle/distance and atom comparisons in the archive.
+It requires explicit centers and valid plane partners. Helix inference
+requires a single conformer. Hard distance and angle cutoffs are piecewise
+differentiable. These terms need calibration before production use.
+
+Run `python -m pytest tests/test_electro.py tests/test_autograd.py` for
+pair, gradient, masking, checkpoint and optimizer checks.
+
+## Geometry and optimization
 
 Peptide constraints now use degrees and match complete CA–C–N–CA groups
 within a batch, chain and alternative. Consecutive residue numbers are

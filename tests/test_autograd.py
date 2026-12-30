@@ -22,9 +22,11 @@ def example():
 def test_checkpoint(example):
     model, _, _ = example
     weights = torch.load(ROOT / "parameters/final_model.weights", map_location="cpu")
-    assert len(model.unsupported_weights) == 4
-    assert all(k.startswith("electro_net.") for k in model.unsupported_weights)
-    assert len(model.state_dict()) == 12
+    assert not model.unsupported_weights
+    assert len(model.state_dict()) == 16
+    for key in weights:
+        if key.startswith("electro_net."):
+            torch.testing.assert_close(model.state_dict()[key], weights[key])
     torch.testing.assert_close(model.angleScorer.weight_sc, weights["angleScorer.weightSC"])
     torch.testing.assert_close(model.vdw.weight, weights["vdw.weight"])
 
@@ -87,3 +89,19 @@ def test_periodic_density_corner():
     torch.testing.assert_close(score[0], score[1])
     gradient, = torch.autograd.grad(score.sum(), x)
     torch.testing.assert_close(gradient[0], gradient[1])
+
+
+def test_charged_terminals(example):
+    model, xyz, info = example
+    # Bring the two terminal charge sites into the pair list for this diagnostic.
+    first, last = [
+        info[2][(info[1][:, 4] == hashings.atom_hash["ALA"][name]).nonzero()[-1, 0]]
+        for name in ("tN", "OXT")
+    ]
+    moved = xyz.clone()
+    moved[0, last] = moved[0, first] + xyz.new_tensor([0., 5., 0.])
+    moved.requires_grad_()
+    electro = model(moved, info)[..., 2].sum()
+    assert electro.item() < 0
+    dx, dw = torch.autograd.grad(electro, (moved, model.electro_net.weightNonVirt))
+    assert torch.isfinite(dx).all() and dx.norm() > 0 and dw.item() < 0

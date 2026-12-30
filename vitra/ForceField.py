@@ -40,7 +40,7 @@ class ForceField(torch.nn.Module):
     The main ForceField class that combines all energy terms.
     """
 
-    def __init__(self, device='cpu'):
+    def __init__(self, device='cpu', *, electrostatic_corrections=()):
         """
         It initializes the force field object
         """
@@ -56,7 +56,8 @@ class ForceField(torch.nn.Module):
         self.hbond_net = HBondNet(
             dev=self.device, donor=self.donor, acceptor=self.acceptor,
             backbone_atoms=self.backbone, hbond_ar=self.aromatic)
-        self.electro_net = ElectrostaticsEnergy(dev=self.device, backbone_atoms=self.backbone)
+        self.electro_net = ElectrostaticsEnergy(dev=self.device, backbone_atoms=self.backbone,
+                                                corrections=electrostatic_corrections)
         self.clash_net = ClashEnergy(
             dev=self.device, backbone_atoms=self.backbone, donor=self.donor, acceptor=self.acceptor)
         self.vdw = Vdw(dev=self.device, backbone_atoms=self.backbone)
@@ -68,12 +69,8 @@ class ForceField(torch.nn.Module):
         weights_path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                     "parameters", "final_model.weights")
         self.register_load_state_dict_pre_hook(self._legacy_angles)
-        result = self.load_state_dict(torch.load(weights_path, map_location=device), strict=False)
+        result = self.load_state_dict(torch.load(weights_path, map_location=device), strict=True)
         self.unsupported_weights = tuple(result.unexpected_keys)
-        legacy = {"electro_net." + key for key in
-                  ("weightNonVirt", "weightargStack", "weightotherVirtuals", "weightKon")}
-        if result.missing_keys or set(result.unexpected_keys) - legacy:
-            raise RuntimeError(f"Incompatible force field checkpoint: {result}")
 
     @staticmethod
     def _legacy_angles(module, state, prefix, *args):
@@ -209,7 +206,7 @@ class ForceField(torch.nn.Module):
 
         electro_data = ElectrostaticsData(
             coords=coords, atom_description=atom_description, atom_pairs=atom_pairs,
-            hbond_net=hbond_network, alternative_mask=alternative_mask, facc=facc
+            partners=partners_final, hbond_net=hbond_network, alternative_mask=alternative_mask, facc=facc
         )
         residue_electro_mc, residue_electro_sc, _, _ = self.electro_net(electro_data)
 
