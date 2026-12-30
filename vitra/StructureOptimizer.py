@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 
 import math
-import time
 import torch
 
 from vitra.mutate import rotator
@@ -29,7 +28,7 @@ def optimize(model, coords, info_tensors, epochs=50, verbose=False, learning_rat
     Returns
     -------
     yp : torch.Tensor
-    shape: shape (Batch, nChains, nResi, nMutants, 10)
+    shape: shape (Batch, nChains, nResi, nMutants, 11)
     The Gibbs energy of the input proteins. The dimensions are organized as follow:
 
     The batch dimension refers to the protein number (same order of the one defined by the vitra.utils.parse_pdb
@@ -50,59 +49,47 @@ def optimize(model, coords, info_tensors, epochs=50, verbose=False, learning_rat
     10: Rotamer Violation
 
     coords_local: torch.tensor
-                shape: (Batch, nAtoms)
+                shape: (Batch, nAtoms, 3)
                 coordinates of the optimized proteins
     """
 
     dev = model.device
     rotator_obj = rotator.RotateStruct(dev=dev)
 
-    atom_number, atom_description, coordsIndexingAtom, partnersIndexingAtom, \
-        angle_indices, alternativeMask = info_tensors
+    _, atom_description, _, _, _, alternativeMask = info_tensors
 
     batch = atom_description[:, hashings.atom_description_hash["batch"]].max() + 1
     maxseq = atom_description[:, hashings.atom_description_hash["resnum"]].max() + 1
     maxchain = atom_description[:, hashings.atom_description_hash["chain"]].max() + 1
 
     naltern = alternativeMask.shape[-1]
-    dummy_rotationSC = torch.zeros((batch, maxchain, maxseq, naltern, 8), device=dev, dtype=torch.float)
-
-    dummy_translationBB = torch.zeros((batch, maxchain, maxseq, naltern, 3), device=dev, dtype=torch.float)
-    dummy_rotationSC.requires_grad = True
-    dummy_translationBB.requires_grad = True
-
-    optimizer = torch.optim.Adam([
-        {'params': dummy_translationBB, "lr": learning_rate},
-        {'params': dummy_rotationSC, 'lr': learning_rate}
-    ], amsgrad=True, eps=0.1)
-
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.9, patience=10,
-                                                           threshold=0.0001, threshold_mode='rel',
-                                                           cooldown=0, min_lr=0, eps=1e-08)
-
-    optimizer.zero_grad()
-
-    startRotation = []
-
-    for e in range(epochs):
-        start_time = time.time()
-
-        dummy_rotationSCAngles = torch.sin(dummy_rotationSC) * math.pi
-
-        start = time.time()
-
-        coords_local = rotator_obj(coords, info_tensors, dummy_rotationSCAngles, backbone_rotation=backbone_rotation)
-
-        startRotation += [start - time.time()]
-
-        yp = model(coords_local, info_tensors)
-        loss = yp.sum()
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad()
-        scheduler.step(float(loss.data.cpu()))
+    if epochs < 0:
+        raise ValueError("epochs must be nonnegative")
+    rotation = torch.zeros((batch, maxchain, maxseq, naltern, 8), device=dev, requires_grad=True)
+    optimizer = torch.optim.Adam([rotation], lr=learning_rate, amsgrad=True, eps=0.1)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.9)
+    best_loss = math.inf
+    for step in range(epochs + 1):
+        moved = rotator_obj(coords, info_tensors, math.pi * rotation.sin(),
+                            backbone_rotation=backbone_rotation) if epochs else coords
+        scores = model(moved, info_tensors)
+        loss = scores.sum()
+        value = loss.detach().item()
+        if not math.isfinite(value):
+            raise FloatingPointError("Nonfinite structure energy")
         if verbose:
-            print(" \t optimizing epoch:", e, "loss:", round(yp.sum().data.cpu().tolist(), 4), "time ",
-                  round((time.time() - start_time), 4))
-
-    return yp, coords_local
+            print("optimization step", step, "loss", value)
+        if value < best_loss:
+            best_loss = value
+            best = scores.detach(), moved.detach()
+        if step == epochs or not loss.requires_grad:
+            break
+        gradient, = torch.autograd.grad(loss, rotation, allow_unused=True)
+        if gradient is None:
+            break
+        if not torch.isfinite(gradient).all():
+            raise FloatingPointError("Nonfinite torsion gradient")
+        rotation.grad = gradient
+        optimizer.step()
+        scheduler.step(value)
+    return best

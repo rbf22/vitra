@@ -658,12 +658,12 @@ class RotateStruct:
                         masked_translation).unsqueeze(-1)).squeeze(-1))
 
                 rotate_coord_mask = padding_mask.clone()
-                rotate_coord_mask[rotate_coord_mask] = todoMask
+                rotate_coord_mask[padding_mask] = todoMask
+                rotate_coord_mask[rotate_coord_mask.clone()] = existingRotation
 
                 rotated_coords = rotated_coords.masked_scatter(rotate_coord_mask.unsqueeze(-1).repeat(1, 3), fat)
 
-        torch.arange(rotated_coords.shape[0])
-        rotated_coords_final = torch.full(coordinates.shape, float(PADDING_INDEX), device=coordinates.device)
+        rotated_coords_final = coordinates.clone()
 
         rotated_coords_final[
             atom_description[:, hashings.atom_description_hash["batch"]].long(), coordsIndexingAtom] = rotated_coords

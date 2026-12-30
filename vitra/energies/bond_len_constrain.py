@@ -5,7 +5,7 @@ import math
 import torch
 
 from vitra.sources import hashings, math_utils
-from vitra.sources.globalVariables import PADDING_INDEX, EPS
+from vitra.sources.globalVariables import EPS
 
 
 class BondLengthConstraintEnergy(torch.nn.Module):
@@ -36,52 +36,21 @@ class BondLengthConstraintEnergy(torch.nn.Module):
             scores.append(log_prob.unsqueeze(-1))
         return torch.cat(scores, dim=-1)
 
-    def _find_peptide_bonds(self, atom_description):
-        """Finds peptide bonds between C and N atoms."""
-        at_name = atom_description[:, hashings.atom_description_hash['at_name']]
-        resnum = atom_description[:, hashings.atom_description_hash['resnum']].long()
-        chain_ind = atom_description[:, hashings.atom_description_hash['chain']].long()
-
-        c_atoms = (at_name == hashings.atom_hash['ALA']['C'])
-        n_atoms = (at_name == hashings.atom_hash['ALA']['N'])
-
-        c_indices = torch.where(c_atoms)[0]
-        n_indices = torch.where(n_atoms)[0]
-
-        peptide_bonds = []
-        for c_idx in c_indices:
-            for n_idx in n_indices:
-                if resnum[c_idx] + 1 == resnum[n_idx] and chain_ind[c_idx] == chain_ind[n_idx]:
-                    peptide_bonds.append((c_idx, n_idx))
-        return torch.tensor(peptide_bonds, device=self.dev) if peptide_bonds else None
-
-    def _get_ca_indices(self, peptide_bonds, atom_description):
-        """Gets the indices of the C-alpha atoms for the peptide bonds."""
-        if peptide_bonds is None:
-            return None, None
-
-        resnum = atom_description[:, hashings.atom_description_hash['resnum']].long()
-        chain_ind = atom_description[:, hashings.atom_description_hash['chain']].long()
-        at_name = atom_description[:, hashings.atom_description_hash['at_name']]
-        ca_atoms = at_name == hashings.atom_hash['ALA']['CA']
-
-        try:
-            c_resnum = resnum[peptide_bonds[:, 0]]
-            n_resnum = resnum[peptide_bonds[:, 1]]
-            c_chain = chain_ind[peptide_bonds[:, 0]]
-            n_chain = chain_ind[peptide_bonds[:, 1]]
-        except (TypeError, IndexError):
-            return None, None
-
-        ca_indices_c_res, ca_indices_n_res = [], []
-        for i in range(len(peptide_bonds)):
-            ca_c = torch.where((resnum == c_resnum[i]) & (chain_ind == c_chain[i]) & ca_atoms)[0]
-            ca_indices_c_res.append(ca_c[0] if len(ca_c) > 0 else PADDING_INDEX)
-            ca_n = torch.where((resnum == n_resnum[i]) & (chain_ind == n_chain[i]) & ca_atoms)[0]
-            ca_indices_n_res.append(ca_n[0] if len(ca_n) > 0 else PADDING_INDEX)
-
-        return torch.tensor(ca_indices_c_res, device=self.dev), \
-               torch.tensor(ca_indices_n_res, device=self.dev)
+    def _peptide_indices(self, atom_description):
+        """Match complete CA-C-N-CA groups within a single alternative."""
+        groups = {}
+        for i, (batch, chain, number, _, atom, *_) in enumerate(atom_description.tolist()):
+            groups.setdefault((batch, chain, number), {})[atom] = i
+        names = {atoms[key]: key for atoms in hashings.atom_hash.values()
+                 for key in ("CA", "C", "N") if key in atoms}
+        residues = {key: {names[a]: idx for a, idx in atoms.items() if a in names}
+                    for key, atoms in groups.items()}
+        rows = []
+        for (batch, chain, number), left in residues.items():
+            right = residues.get((batch, chain, number + 1), {})
+            if "CA" in left and "C" in left and "N" in right and "CA" in right:
+                rows.append((left["C"], right["N"], left["CA"], right["CA"]))
+        return torch.tensor(rows, device=self.dev, dtype=torch.long).reshape(-1, 4)
 
     def _calculate_geometry_and_scores(self, scored_bonds, ca_indices_c, ca_indices_n, coords, resname):
         """Calculates bond lengths, angles, and scores."""
@@ -100,14 +69,14 @@ class BondLengthConstraintEnergy(torch.nn.Module):
         v_nca_n = ca_n_coords - n_coords
         v_cac_c = c_coords - ca_c_coords
 
-        c_n_ca_angle, mask1, _ = math_utils.angle2dVectors(v_cn, v_nca_n)
+        c_n_ca_angle, mask1, _ = math_utils.angle2dVectors(-v_cn, v_nca_n)
         ca_c_n_angle, mask2, _ = math_utils.angle2dVectors(v_cac_c, -v_cn)
         valid_angles = mask1.squeeze(-1) & mask2.squeeze(-1)
 
         peptide_bond_length = torch.norm(v_cn, dim=1)
         distro_input = torch.cat([peptide_bond_length[valid_angles].unsqueeze(-1),
-                                  c_n_ca_angle[valid_angles],
-                                  ca_c_n_angle[valid_angles]], dim=1)
+                                  torch.rad2deg(c_n_ca_angle[valid_angles]),
+                                  torch.rad2deg(ca_c_n_angle[valid_angles])], dim=1)
 
         if distro_input.shape[0] > 0:
             seq = resname[scored_bonds[valid_angles][:, 0]].long()
@@ -130,33 +99,17 @@ class BondLengthConstraintEnergy(torch.nn.Module):
         resi_energy = torch.zeros((batch_size, n_chains, n_res, alternatives.shape[-1]),
                                   dtype=self.float_type, device=self.dev)
 
-        peptide_bonds = self._find_peptide_bonds(atom_description)
-        if peptide_bonds is None:
-            return resi_energy
-
-        ca_indices_c, ca_indices_n = self._get_ca_indices(peptide_bonds, atom_description)
-        if ca_indices_c is None:
-            return resi_energy
-
-        valid_mask = (ca_indices_c != PADDING_INDEX) & (ca_indices_n != PADDING_INDEX)
-
-        if peptide_bonds is not None:
-            scores, scored_bonds = self._calculate_geometry_and_scores(
-                peptide_bonds[valid_mask], ca_indices_c[valid_mask],
-                ca_indices_n[valid_mask], coords, resname)
-        else:
-            scores, scored_bonds = None, None
-
-        if scores is not None and scored_bonds is not None:
-            batch_ind_c = batch_ind[scored_bonds[:, 0]]
-            chain_ind_c = chain_ind[scored_bonds[:, 0]]
-            resnum_c = resnum[scored_bonds[:, 0]]
-
-            alt = 0
-            indices = (batch_ind_c, chain_ind_c, resnum_c,
-                       torch.full_like(batch_ind_c, alt))
-            resi_energy.index_put_(indices, scores * (1 - torch.tanh(-self.weight)))
-
+        for alt, present in enumerate(alternatives.bool().T):
+            indices = torch.where(present)[0]
+            groups = indices[self._peptide_indices(atom_description[present])]
+            if not len(groups):
+                continue
+            scores, bonds = self._calculate_geometry_and_scores(
+                groups[:, :2], groups[:, 2], groups[:, 3], coords, resname)
+            if scores is not None:
+                carbon = bonds[:, 0]
+                resi_energy[batch_ind[carbon], chain_ind[carbon], resnum[carbon], alt] = (
+                    scores * (1 + torch.tanh(self.weight)))
         return resi_energy
 
     def get_weights(self):

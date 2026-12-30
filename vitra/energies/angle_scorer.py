@@ -17,6 +17,7 @@ class ScoreData:
     batch_idx: torch.Tensor
     chain_idx: torch.Tensor
     resnum_idx: torch.Tensor
+    resname_idx: torch.Tensor
 
 class AngleScorerEnergy(torch.nn.Module):
     r"""
@@ -39,9 +40,36 @@ class AngleScorerEnergy(torch.nn.Module):
         self.kde_sc = {}
         self.load()
 
+    @staticmethod
+    def _log_prob(model, angles):
+        """Skip incomplete torsions and blend adjacent images at the angular seam."""
+        valid = (angles != PADDING_INDEX).all(dim=1)
+        result = angles.new_zeros(len(angles))
+        if not valid.any():
+            return result
+        x = angles[valid]
+        # Each fitted density lives on a line. Blend adjacent images within
+        # 0.1 rad of each seam, including corners where several angles wrap.
+        rows = torch.arange(len(x), device=x.device)
+        weights = x.new_ones(len(x))
+        for axis in range(x.shape[1]):
+            angle = x[:, axis]
+            near = angle.abs() > torch.pi - 0.1
+            if not near.any():
+                continue
+            t = (1 - (torch.pi - angle.abs()) / 0.1).clamp(0, 1)
+            blend = 0.5 * t.square() * (3 - 2 * t)
+            image = x[near].clone()
+            image[:, axis] -= angle[near].sign() * (2 * torch.pi)
+            weights = torch.cat((weights * (1 - blend), (weights * blend)[near]))
+            rows = torch.cat((rows, rows[near]))
+            x = torch.cat((x, image))
+        result[valid] = angles.new_zeros(valid.sum()).index_add(0, rows, weights * model.log_prob(x))
+        return result
+
     def _get_scores(self, data: ScoreData):
         """Calculates the scores for a given amino acid."""
-        mask_j = data.resnum_idx == data.aa_idx
+        mask_j = data.resname_idx == data.aa_idx
         batch_j = data.batch_idx[mask_j].long()
         chain_j = data.chain_idx[mask_j].long()
         resnum_j = data.resnum_idx[mask_j].long()
@@ -50,16 +78,16 @@ class AngleScorerEnergy(torch.nn.Module):
         inp_bb_reshaped = inp_bb.reshape(-1, 3)
         bb_angle = [0, 1]
 
-        bb_prob = (self.kde_bb[data.aa_idx].log_prob(inp_bb_reshaped[:, bb_angle]) *
+        bb_prob = (self._log_prob(self.kde_bb[data.aa_idx], inp_bb_reshaped[:, bb_angle]) *
                    (1 - torch.tanh(-self.weight_bb))).clamp(max=5.0)
-        omega_prob = self.kde_omega[data.aa_idx].log_prob(inp_bb_reshaped[:, [2]]) * \
+        omega_prob = self._log_prob(self.kde_omega[data.aa_idx], inp_bb_reshaped[:, [2]]) * \
                     (1 - torch.tanh(-self.weight_omega))
 
         sc_prob = torch.zeros_like(bb_prob)
         if data.aa_idx in self.kde_sc:
             n_chi = self.kde_sc[data.aa_idx].s[0][0].in_features
             inp_sc = data.angles[batch_j, chain_j, resnum_j, :, 3:3 + n_chi]
-            sc_prob = (self.kde_sc[data.aa_idx].log_prob(inp_sc.reshape(-1, n_chi)) *
+            sc_prob = (self._log_prob(self.kde_sc[data.aa_idx], inp_sc.reshape(-1, n_chi)) *
                        (1 - torch.tanh(-self.weight_sc[data.aa_idx]))).clamp(max=5.0)
 
         return bb_prob, omega_prob, sc_prob, mask_j
@@ -82,23 +110,21 @@ class AngleScorerEnergy(torch.nn.Module):
         rotamer_violation = torch.zeros((batch, nchains, nres, naltern),
                                         dtype=self.float_type, device=self.dev)
 
-        res_info = torch.unique(atom_description[:, [0, 1, 2, 3]], dim=0)
-        batch_idx, chain_idx, resnum_idx, resname_idx = res_info.T
-        batch_idx = batch_idx.long()
-        chain_idx = chain_idx.long()
-        resnum_idx = resnum_idx.long()
+        for alt, present in enumerate(alternatives.bool().T):
+            res_info = torch.unique(atom_description[present, :4], dim=0)
+            batch_idx, chain_idx, resnum_idx, resname_idx = res_info.T
+            batch_idx = batch_idx.long()
+            chain_idx = chain_idx.long()
+            resnum_idx = resnum_idx.long()
 
-        unique_aa = torch.unique(resname_idx[resname_idx != PADDING_INDEX])
+            unique_aa = torch.unique(resname_idx[resname_idx != PADDING_INDEX])
 
-        for aa_idx in unique_aa.tolist():
-            score_data = ScoreData(aa_idx, angles, batch_idx, chain_idx, resnum_idx)
-            bb_prob, omega_prob, sc_prob, mask_j = self._get_scores(score_data)
+            for aa_idx in unique_aa.long().tolist():
+                score_data = ScoreData(aa_idx, angles[..., alt:alt + 1, :], batch_idx, chain_idx, resnum_idx, resname_idx)
+                bb_prob, omega_prob, sc_prob, mask_j = self._get_scores(score_data)
 
-            fullmask = torch.zeros_like(bb_score, dtype=torch.bool)
-            fullmask[batch_idx[mask_j], chain_idx[mask_j], resnum_idx[mask_j], :] = True
-
-            score = ((-1.0 * (bb_prob + omega_prob + sc_prob) + 0.0).clamp(0, 5))
-            bb_score[fullmask] = score.reshape(fullmask.sum().item())
+                score = (-(bb_prob + omega_prob + sc_prob)).clamp(0, 5)
+                bb_score[batch_idx[mask_j], chain_idx[mask_j], resnum_idx[mask_j], alt] = score
 
         if return_raw_values:
             return bb_score
@@ -141,4 +167,7 @@ class AngleScorerEnergy(torch.nn.Module):
                     sc_model.load_state_dict(torch.load(sc_path,
                                                   map_location=torch.device(self.dev)))
                     self.kde_sc[i] = sc_model
+        for models in (self.kde_bb, self.kde_omega, self.kde_sc):
+            for model in models.values():
+                model.eval().requires_grad_(False)
         return True
