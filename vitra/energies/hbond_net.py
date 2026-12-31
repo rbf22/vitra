@@ -560,6 +560,7 @@ class HBondNet(torch.nn.Module):
 
             final_indices = final_indices[m]
             final_hbond_score = final_hbond_score[m]
+            return (final_hbond_score, final_indices, full_mask)
         else:
             final_hbond_score = []
             final_indices = []
