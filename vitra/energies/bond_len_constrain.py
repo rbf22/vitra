@@ -19,8 +19,10 @@ class BondLengthConstraintEnergy(torch.nn.Module):
         self.dev = dev
         self.float_type = torch.float
         self.weight = torch.nn.Parameter(torch.tensor([0.0], device=self.dev))
-        self.mean = torch.tensor([[1.33, 121.7, 116.2]] * 20, device=self.dev)
-        self.std = torch.tensor([[0.02, 3.0, 3.0]] * 20, device=self.dev)
+        # Angles are in radians (angle2dVectors returns radians); the
+        # previous degree values made every peptide saturate the EPS clamp.
+        self.mean = torch.tensor([[1.33, math.radians(121.7), math.radians(116.2)]] * 20, device=self.dev)
+        self.std = torch.tensor([[0.02, math.radians(3.0), math.radians(3.0)]] * 20, device=self.dev)
 
     def _score_distribution(self, inputs, seq):
         """

@@ -333,8 +333,19 @@ class SolventAccessibility(torch.nn.Module):
         factor_red = 1.0 / (orbsize * 2)
         correction_dist = coor_dist * factor_red
         existing_fakeatomsA1 = ~fake_atoms[atomPairs1, :, 0].eq(PADDING_INDEX)
-        existing_fakeatomsA1[acceptor_mask][:, :-self.nFO] = False
-        existing_fakeatomsA1[donor_mask][:, self.nH:] = False
+        # Chained-index assignments ([mask][:, cols] = False) modify a copy
+        # in PyTorch and were no-ops; apply the slot filter properly:
+        # acceptor-only rows keep free-orbital slots, donor-only rows keep
+        # hydrogen slots, atoms that are both keep all slots.
+        _cols = torch.arange(existing_fakeatomsA1.shape[1], device=self.dev)
+        _h_cols = (_cols < self.nH).unsqueeze(0)
+        _fo_cols = (_cols >= self.nH).unsqueeze(0)
+        _acc_only = acceptor_mask & ~donor_mask
+        _don_only = donor_mask & ~acceptor_mask
+        if _acc_only.any():
+            existing_fakeatomsA1[_acc_only] = existing_fakeatomsA1[_acc_only] & _fo_cols
+        if _don_only.any():
+            existing_fakeatomsA1[_don_only] = existing_fakeatomsA1[_don_only] & _h_cols
         fakeAtomsPW1 = fake_atoms[atomPairs1][existing_fakeatomsA1]
         coordsPW = coords[atomPairs1].unsqueeze(1).expand(-1, nfakeAtoms, -1)[existing_fakeatomsA1]
         coordsOtherPW = coords[atomPairs2].unsqueeze(1).expand(-1, nfakeAtoms, -1)[existing_fakeatomsA1]
@@ -482,7 +493,9 @@ class SolventAccessibility(torch.nn.Module):
             (atomName, hashings.property_hashings['solvenergy_props']['Occmax'])].unsqueeze(-1).expand(
             occ_atomsFacc.shape)
         occ_atomsFacc[m & (occ_atomsFacc < occ)] = occ[m & (occ_atomsFacc < occ)]
-        occ_atomsFacc[m & (occ_atomsFacc < occMax)] = occMax[m & (occ_atomsFacc < occMax)]
+        # Clip at Occmax from above (was "<", which overwrote almost every
+        # atom to Occmax and made facc >= 1 everywhere).
+        occ_atomsFacc[m & (occ_atomsFacc > occMax)] = occMax[m & (occ_atomsFacc > occMax)]
         denom = occMax - occ
         bad_denom = denom.eq(0)
         denom[bad_denom] = 1

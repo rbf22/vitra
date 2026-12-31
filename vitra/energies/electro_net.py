@@ -61,7 +61,16 @@ class ElectrostaticsEnergy(torch.nn.Module):
         return is_charged_mask, arg_involved
 
     def net(self, data: ElectrostaticsData):
-        """Calculates the electrostatic energy."""
+        """Calculates the electrostatic energy.
+
+        Previously this computed the charged-pair masks and then discarded
+        them, returning empty tensors (the term was identically zero).
+        Implemented as the FoldX form (Guerois et al. 2002, Eqs. 4-5) with
+        vitra table charges: Coulomb term with a burial-interpolated
+        dielectric (8 buried -> 80 exposed from facc), Debye screening at
+        IONIC_STRENGTH, excluding pairs already in the H-bond network
+        (salt bridges are scored by HBondNet) and same-residue pairs.
+        """
         if data.calculate_helical_dipoles:
             ncp_mask, ccp_mask = data_structures.get_helical_dipoles(
                 atom_pairs=data.atom_pairs, hbond_net=data.hbond_net,
@@ -71,9 +80,38 @@ class ElectrostaticsEnergy(torch.nn.Module):
             ccp_mask = torch.zeros(data.atom_pairs.shape, dtype=torch.bool, device=self.dev)
 
         at_name1, at_name2 = self._get_base_tensors(data.atom_description, data.atom_pairs)
-        self._get_masks(at_name1, at_name2, ncp_mask, ccp_mask)
+        is_charged_mask, _arg_involved = self._get_masks(at_name1, at_name2, ncp_mask, ccp_mask)
 
-        return torch.empty(0, device=self.dev), torch.empty(0, 2, dtype=torch.long, device=self.dev)
+        resnum1 = data.atom_description[(data.atom_pairs[:, 0], hashings.atom_description_hash['resnum'])]
+        resnum2 = data.atom_description[(data.atom_pairs[:, 1], hashings.atom_description_hash['resnum'])]
+        chain1 = data.atom_description[(data.atom_pairs[:, 0], hashings.atom_description_hash['chain'])]
+        chain2 = data.atom_description[(data.atom_pairs[:, 1], hashings.atom_description_hash['chain'])]
+        same_residue = (resnum1 == resnum2) & (chain1 == chain2)
+        not_self = data.atom_pairs[:, 0] != data.atom_pairs[:, 1]
+
+        mask = is_charged_mask & ~same_residue & not_self
+        if data.hbond_net is not None and data.hbond_net.shape[0] == data.atom_pairs.shape[0]:
+            mask = mask & ~data.hbond_net.bool().to(self.dev)
+        if not mask.any():
+            return torch.empty(0, device=self.dev), torch.empty(0, 2, dtype=torch.long, device=self.dev)
+
+        pairs = data.atom_pairs[mask]
+        dists = torch.pairwise_distance(data.coords[pairs[:, 0]], data.coords[pairs[:, 1]]).clamp(min=1e-6)
+        q1 = hashings.atom_Properties[(at_name1[mask], hashings.property_hashings['hbond_params']['charge'])]
+        q2 = hashings.atom_Properties[(at_name2[mask], hashings.property_hashings['hbond_params']['charge'])]
+        # Atoms without H-bond parameters carry PADDING_INDEX (-999) charges
+        # (e.g. ARG CZ, included via the arg-stacking mask): treat as neutral
+        # instead of letting 999*999 blow up.
+        q1 = torch.where(q1.abs() > 900, torch.zeros_like(q1), q1)
+        q2 = torch.where(q2.abs() > 900, torch.zeros_like(q2), q2)
+        facc = data.facc.clamp(0.0, 1.0)
+        burial = 0.5 * (facc[pairs[:, 0], 0] + facc[pairs[:, 1], 0])
+        # FoldX Eqs. 4-5: dielectric interpolates 8 (buried) -> 80 (exposed).
+        dielectric = 8.0 + 72.0 * (1.0 - burial)
+        kappa = 5.66 * math.sqrt(IONIC_STRENGTH / TEMPERATURE)
+        energy = (1 - torch.tanh(self.weight)) * 332.0637 * q1 * q2 / (dielectric * dists) \
+            * torch.exp(-kappa * dists)
+        return energy, pairs
 
     def forward(self, data: ElectrostaticsData):
         """Forward pass for the ElectrostaticsEnergy module."""
@@ -114,6 +152,17 @@ class ElectrostaticsEnergy(torch.nn.Module):
         finalSC.index_put_(indices, (atomEnergy[mask]), accumulate=True)
         return finalMC, finalSC
 
-    def bind_to_atoms(self, _network_energy, _network_pairs, altern_mask):
-        """Binds the electrostatic energy to atoms."""
-        return torch.zeros((altern_mask.shape[0], altern_mask.shape[-1]), device=self.dev)
+    def bind_to_atoms(self, network_energy, network_pairs, altern_mask):
+        """Binds the electrostatic energy to atoms (half to each partner)."""
+        energy_atom_atom = torch.zeros((altern_mask.shape[0], altern_mask.shape[-1]),
+                                       dtype=self.float_type, device=self.dev)
+        if network_pairs.numel() == 0:
+            return energy_atom_atom
+        net_energy = network_energy * 0.5
+        for alt in range(altern_mask.shape[-1]):
+            mask = altern_mask[(network_pairs[:, 0], alt)] & altern_mask[(network_pairs[:, 1], alt)]
+            alt_index = torch.full(mask.shape, alt, device=self.dev, dtype=torch.long)[mask]
+            atom_pair_alt = network_pairs[mask]
+            energy_atom_atom.index_put_((atom_pair_alt[:, 0], alt_index), net_energy[mask], accumulate=True)
+            energy_atom_atom.index_put_((atom_pair_alt[:, 1], alt_index), net_energy[mask], accumulate=True)
+        return energy_atom_atom

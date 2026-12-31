@@ -170,25 +170,71 @@ class ClashEnergy(torch.nn.Module):
             excluded_heavy_oca_mask |= (at_name[:, 0].eq(pair[0]) & at_name[:, 1].eq(pair[1])) | \
                                        (at_name[:, 0].eq(pair[1]) & at_name[:, 1].eq(pair[0]))
 
-        excluded = torch.zeros(first_mask.shape, dtype=torch.bool, device=self.dev)[first_mask]
-        first_excluded = (plus1_residues_mask & covalent_bonds_mask) | (
-                    minus1_residues_mask & covalent_bonds_mask_reverse)
-        excluded[first_excluded] = True
-        excluded[first_excluded & excluded_heavy_oca_mask] = True
-
+        # --- Pair-group masks (MadraX paper, Clashes section) -------------
+        # The previous implementation built masks from atom-type codes
+        # ((type1 == i) | (type2 == i) for i in range(6)) over codes that
+        # run 1..16, so most atoms never matched any mask and almost no
+        # clashes were scored; the covalent exclusions above were also
+        # written into a tensor that was then discarded.  MadraX instead
+        # groups *pairs*: (1) same residue, (2) H-bonds, (3) disulfides,
+        # (4) consecutive-residue backbone, (5) donor-acceptor pairs not
+        # forming an H-bond, (6) the rest, each with its own tolerance
+        # (10th percentile of d - (Ri+Rj) over crystal structures).
+        # self.tollerances order is [rest, hbond, same, bb_consec, da,
+        # disulfide] = [-0.0315, 0.182, 0.061, -0.036, 0.0007, -1.313];
+        # the -1.313 value matches the SG-SG separation of a disulfide.
+        distmat_f = distmat[first_mask]
         pre_long_mask[pre_long_mask.clone()] = first_mask
 
-        at_name1 = atom_description[(atom_pairs[:, 0], hashings.atom_description_hash['at_name'])].long()
-        at_name2 = atom_description[(atom_pairs[:, 1], hashings.atom_description_hash['at_name'])].long()
+        def _align_network(network):
+            if network is None or network.shape[0] != pre_long_mask.shape[0]:
+                return torch.zeros(atom_pairs.shape[0], dtype=torch.bool, device=self.dev)
+            return network.to(self.dev)[pre_long_mask].bool()
 
-        type1 = self.hash_short[at_name1]
-        type2 = self.hash_short[at_name2]
+        hbond_f = _align_network(hbond_network)
+        disulfide_f = _align_network(disulfide_network)
 
-        clash_masks = []
-        for i in range(6):
-            mask = (type1 == i) | (type2 == i)
-            clash_masks.append(mask)
+        resnum1 = atom_description[(atom_pairs[:, 0], hashings.atom_description_hash['resnum'])].long()
+        resnum2 = atom_description[(atom_pairs[:, 1], hashings.atom_description_hash['resnum'])].long()
+        same_residue = (resnum1 == resnum2) & same_chain_mask
+        bb_consec = is_backbone_mask[:, 0] & is_backbone_mask[:, 1] & \
+            (resnum1 - resnum2).abs().eq(1) & same_chain_mask
 
+        def _in_set(atnames, values):
+            out = torch.zeros(atnames.shape, dtype=torch.bool, device=self.dev)
+            for v in values:
+                out |= atnames.eq(v)
+            return out
+
+        donor1 = _in_set(at_name[:, 0], self.donor)
+        donor2 = _in_set(at_name[:, 1], self.donor)
+        acceptor1 = _in_set(at_name[:, 0], self.acceptor)
+        acceptor2 = _in_set(at_name[:, 1], self.acceptor)
+        donor_acceptor = (donor1 & acceptor2) | (acceptor1 & donor2)
+
+        # Exclude covalently bonded neighbours: the consecutive-residue
+        # covalent masks computed above, plus same-residue pairs closer
+        # than any non-bonded contact (disulfide SG-SG pairs are kept and
+        # handled by their own group).  Self-pairs are excluded too.
+        bonded_close = same_residue & distmat_f.lt(1.9) & ~disulfide_f
+        excluded = (((plus1_residues_mask & covalent_bonds_mask) |
+                     (minus1_residues_mask & covalent_bonds_mask_reverse) |
+                     bonded_close) & ~disulfide_f) | (atom_pairs[:, 0] == atom_pairs[:, 1])
+
+        assigned = excluded.clone()
+        group_disulfide = disulfide_f & ~assigned
+        assigned |= group_disulfide
+        group_hbond = hbond_f & ~assigned
+        assigned |= group_hbond
+        group_same = same_residue & ~assigned
+        assigned |= group_same
+        group_bb = bb_consec & ~assigned
+        assigned |= group_bb
+        group_da = donor_acceptor & ~assigned
+        assigned |= group_da
+        group_rest = ~assigned
+
+        clash_masks = [group_rest, group_hbond, group_same, group_bb, group_da, group_disulfide]
         return clash_masks, pre_long_mask
 
     def hard_clash(self, clash_distance, distance, usesoft=False):

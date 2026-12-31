@@ -31,9 +31,9 @@ class AngleScorerEnergy(torch.nn.Module):
         self.name = name
         self.dev = dev
         self.float_type = torch.float
-        self.weight_omega = torch.nn.Parameter(torch.tensor([0.0], device=self.dev))
-        self.weight_bb = torch.nn.Parameter(torch.tensor([0.0], device=self.dev))
-        self.weight_sc = torch.nn.Parameter(torch.zeros(20, device=self.dev))
+        self.weightOmega = torch.nn.Parameter(torch.tensor([0.0], device=self.dev))
+        self.weightBB = torch.nn.Parameter(torch.tensor([0.0], device=self.dev))
+        self.weightSC = torch.nn.Parameter(torch.zeros(20, device=self.dev))
         self.kde_bb = {}
         self.kde_omega = {}
         self.kde_sc = {}
@@ -51,16 +51,16 @@ class AngleScorerEnergy(torch.nn.Module):
         bb_angle = [0, 1]
 
         bb_prob = (self.kde_bb[data.aa_idx].log_prob(inp_bb_reshaped[:, bb_angle]) *
-                   (1 - torch.tanh(-self.weight_bb))).clamp(max=5.0)
+                   (1 - torch.tanh(-self.weightBB))).clamp(max=5.0)
         omega_prob = self.kde_omega[data.aa_idx].log_prob(inp_bb_reshaped[:, [2]]) * \
-                    (1 - torch.tanh(-self.weight_omega))
+                    (1 - torch.tanh(-self.weightOmega))
 
         sc_prob = torch.zeros_like(bb_prob)
         if data.aa_idx in self.kde_sc:
             n_chi = self.kde_sc[data.aa_idx].s[0][0].in_features
             inp_sc = data.angles[batch_j, chain_j, resnum_j, :, 3:3 + n_chi]
             sc_prob = (self.kde_sc[data.aa_idx].log_prob(inp_sc.reshape(-1, n_chi)) *
-                       (1 - torch.tanh(-self.weight_sc[data.aa_idx]))).clamp(max=5.0)
+                       (1 - torch.tanh(-self.weightSC[data.aa_idx]))).clamp(max=5.0)
 
         return bb_prob, omega_prob, sc_prob, mask_j
 
@@ -81,6 +81,9 @@ class AngleScorerEnergy(torch.nn.Module):
                                dtype=self.float_type, device=self.dev)
         rotamer_violation = torch.zeros((batch, nchains, nres, naltern),
                                         dtype=self.float_type, device=self.dev)
+        # MadraX Eq. (2)/(4): backbone entropy and the side-chain chi-KDE
+        # "rotamer violation" are separate terms (previously lumped into
+        # bb_score with rotamer_violation returned as zeros).
 
         res_info = torch.unique(atom_description[:, [0, 1, 2, 3]], dim=0)
         batch_idx, chain_idx, resnum_idx, resname_idx = res_info.T
@@ -97,8 +100,10 @@ class AngleScorerEnergy(torch.nn.Module):
             fullmask = torch.zeros_like(bb_score, dtype=torch.bool)
             fullmask[batch_idx[mask_j], chain_idx[mask_j], resnum_idx[mask_j], :] = True
 
-            score = ((-1.0 * (bb_prob + omega_prob + sc_prob) + 0.0).clamp(0, 5))
+            score = ((-1.0 * (bb_prob + omega_prob) + 0.0).clamp(0, 5))
             bb_score[fullmask] = score.reshape(fullmask.sum().item())
+            rot_score = (-1.0 * sc_prob).clamp(0, 5)
+            rotamer_violation[fullmask] = rot_score.reshape(fullmask.sum().item())
 
         if return_raw_values:
             return bb_score

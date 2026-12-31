@@ -50,6 +50,26 @@ class ForceField(torch.nn.Module):
         hashings.fake_atom_Properties = hashings.fake_atom_Properties.to(device)
         self.device = device
         self._initialize_atom_sets()
+        # Register term submodules so load_state_dict can actually load the
+        # learned (1 - tanh(w)) scale factors from final_model.weights.
+        # (Previously the modules were created fresh inside forward(), so
+        # the load silently discarded every weight.)  Attribute names match
+        # the MadraX final_model.weights keys.
+        self.solvent_accessibility = SolventAccessibility(
+            dev=device, donor=self.donor, acceptor=self.acceptor, backbone_atoms=self.backbone)
+        self.hbond_net = HBondNet(
+            dev=device, donor=self.donor, acceptor=self.acceptor,
+            backbone_atoms=self.backbone, hbond_ar=self.aromatic)
+        self.disulfide_net = DisulfideEnergy(dev=device)
+        self.electro_net = ElectrostaticsEnergy(dev=device, backbone_atoms=self.backbone)
+        self.clash_net = ClashEnergy(
+            dev=device, backbone_atoms=self.backbone, donor=self.donor, acceptor=self.acceptor)
+        self.vdw = Vdw(dev=device, backbone_atoms=self.backbone)
+        self.solvatation = Solvatation(
+            dev=device, backbone_atoms=self.backbone, acceptor=self.acceptor, donor=self.donor)
+        self.EntropySC = SideChainEntropyEnergy(dev=device)
+        self.angleScorer = AngleScorerEnergy(dev=device)
+        self.bondLenConstraint = BondLengthConstraintEnergy(dev=device)
         weights_path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                     "parameters", "final_model.weights")
         self.load_state_dict(torch.load(weights_path, map_location=device), strict=False)
@@ -86,9 +106,15 @@ class ForceField(torch.nn.Module):
                 bb_atoms.add(hashings.atom_hash[res][at])
         self.backbone = list(bb_atoms)
 
-    def get_pairwise_representation(self, coords, atom_number, distance_threshold=7):
+    def get_pairwise_representation(self, coords, atom_number, atom_description=None, distance_threshold=7):
         """
         Calculates the pairwise representation of atoms.
+
+        MadraX keeps each pair once (triangular), except donor-acceptor
+        pairs which are kept in both directions (the H-bond and directed
+        solvation terms are orientation-sensitive).  Keeping both
+        directions for every pair double-counts occupancy densities and
+        pair energies.
         """
         num_atoms = atom_number.shape[0]
         atom_number_pw1 = atom_number.unsqueeze(1).expand(num_atoms, num_atoms).reshape(-1)
@@ -99,6 +125,30 @@ class ForceField(torch.nn.Module):
 
         atom_number_pw1 = atom_number_pw1[padding_mask]
         atom_number_pw2 = atom_number_pw2[padding_mask]
+
+        # Exclude self-pairs (MadraX does the same): otherwise the occupancy
+        # density in SolventAccessibility includes each atom's own volume.
+        not_self = atom_number_pw1.long() != atom_number_pw2.long()
+        atom_number_pw1 = atom_number_pw1[not_self]
+        atom_number_pw2 = atom_number_pw2[not_self]
+
+        triangular = atom_number_pw1.long() < atom_number_pw2.long()
+        keep = triangular
+        if atom_description is not None:
+            at1 = atom_description[(atom_number_pw1.long(), hashings.atom_description_hash['at_name'])]
+            at2 = atom_description[(atom_number_pw2.long(), hashings.atom_description_hash['at_name'])]
+
+            def _in(values, at):
+                out = torch.zeros(at.shape, dtype=torch.bool, device=at.device)
+                for v in values:
+                    out |= at.eq(v)
+                return out
+
+            donor_acceptor = (_in(self.donor, at1) & _in(self.acceptor, at2)) | \
+                             (_in(self.acceptor, at1) & _in(self.donor, at2))
+            keep = triangular | donor_acceptor
+        atom_number_pw1 = atom_number_pw1[keep]
+        atom_number_pw2 = atom_number_pw2[keep]
 
         long_mask = torch.pairwise_distance(coords[atom_number_pw1.long()],
                                           coords[atom_number_pw2.long()]).le(distance_threshold)
@@ -136,7 +186,7 @@ class ForceField(torch.nn.Module):
         for batch in range(independent_groups.max() + 1):
             independent_mask = independent_groups.eq(batch)
             atom_pairs.append(self.get_pairwise_representation(
-                coords, atom_number[independent_mask]))
+                coords, atom_number[independent_mask], atom_description=atom_description))
         atom_pairs = torch.cat(atom_pairs, dim=0)
 
         return coords, partners_final, fake_atoms, atom_pairs
@@ -158,46 +208,33 @@ class ForceField(torch.nn.Module):
         atom_number, atom_description, _, _, angle_indices, alternative_mask = info_tensors
         angles = self._calculate_angles(coords, angle_indices)
 
-        solvent_accessibility = SolventAccessibility(
-            dev=self.device, donor=self.donor, acceptor=self.acceptor, backbone_atoms=self.backbone)
-        cont_rat, facc, cont_rat_pol, _, cont_rat_sc = solvent_accessibility(
+        cont_rat, facc, cont_rat_pol, _, cont_rat_sc = self.solvent_accessibility(
             coords, atom_description, atom_number, atom_pairs, fake_atoms, alternative_mask)
 
-        disulfide_net = DisulfideEnergy(dev=self.device)
         disulfide_data = DisulfideData(
             coords=coords, atom_description=atom_description, atom_pairs=atom_pairs,
             partners=partners_final, alternative_mask=alternative_mask, facc=facc
         )
-        residue_disulfide, atom_disulfide, disulfide_network = disulfide_net(disulfide_data)
+        residue_disulfide, atom_disulfide, disulfide_network = self.disulfide_net(disulfide_data)
 
-        hbond_net = HBondNet(
-            dev=self.device, donor=self.donor, acceptor=self.acceptor,
-            backbone_atoms=self.backbone, hbond_ar=self.aromatic)
-        hbond_mc, hbond_sc, atom_hb, hbond_network = hbond_net(
+        hbond_mc, hbond_sc, atom_hb, hbond_network = self.hbond_net(
             coords, atom_description, atom_number, atom_pairs, fake_atoms,
             alternative_mask, disulfide_network, partners_final, facc)
 
-        electro_net = ElectrostaticsEnergy(dev=self.device, backbone_atoms=self.backbone)
         electro_data = ElectrostaticsData(
             coords=coords, atom_description=atom_description, atom_pairs=atom_pairs,
             hbond_net=hbond_network, alternative_mask=alternative_mask, facc=facc
         )
-        residue_electro_mc, residue_electro_sc, _, _ = electro_net(electro_data)
+        residue_electro_mc, residue_electro_sc, _, _ = self.electro_net(electro_data)
 
-        clash_net = ClashEnergy(
-            dev=self.device, backbone_atoms=self.backbone, donor=self.donor, acceptor=self.acceptor)
-        residue_clash, _, _ = clash_net(
+        residue_clash, _, _ = self.clash_net(
             coords, atom_description, atom_number, atom_pairs,
             alternative_mask, facc, hbond_network, disulfide_network)
 
-        vdw = Vdw(dev=self.device, backbone_atoms=self.backbone)
-        vdw_mc, vdw_sc = vdw(coords, atom_description, alternative_mask, facc)
-        solvatation = Solvatation(
-            dev=self.device, backbone_atoms=self.backbone, acceptor=self.acceptor, donor=self.donor)
-        solv_p, solv_h = solvatation(
+        vdw_mc, vdw_sc = self.vdw(coords, atom_description, alternative_mask, facc)
+        solv_p, solv_h = self.solvatation(
             atom_description, facc, cont_rat, cont_rat_pol, atom_hb, atom_disulfide)
-        entropy_sc_module = SideChainEntropyEnergy(dev=self.device)
-        entropy_sc = entropy_sc_module(
+        entropy_sc = self.EntropySC(
             atom_description,
             cont_rat_sc,
             hbond_sc,
@@ -206,10 +243,8 @@ class ForceField(torch.nn.Module):
             residue_clash,
             alternative_mask
         )
-        bond_len_constraint = BondLengthConstraintEnergy(dev=self.device)
-        peptide_bond_constraints = bond_len_constraint(atom_description, coords, alternative_mask)
-        angle_scorer = AngleScorerEnergy(dev=self.device)
-        entropy_mc, rotamer_violation = angle_scorer(atom_description, angles, alternative_mask)
+        peptide_bond_constraints = self.bondLenConstraint(atom_description, coords, alternative_mask)
+        entropy_mc, rotamer_violation = self.angleScorer(atom_description, angles, alternative_mask)
 
         return {
             "disulfide": residue_disulfide, "hbond_mc": hbond_mc, "hbond_sc": hbond_sc,
